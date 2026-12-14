@@ -16,6 +16,7 @@ process.env.SILLYTAVERN_BACKUPS_CHAT_THROTTLEINTERVAL = '0';
 const {
     ChatStateCache,
     STAT_TIMESTAMP_RACY_MARGIN_NS,
+    armChatIoFault,
     backupDedupeCache,
     chatInfoCache,
     chatStateCache,
@@ -41,6 +42,7 @@ const {
 } = await import('../src/chat-recovery.js');
 
 const {
+    IntegrityMismatchError,
     clearActiveDeferredChatPreWrites,
     createFragmentSearchMatcher,
     getChatInfo,
@@ -1563,6 +1565,383 @@ describe('crash fault-injection tests (SIGKILL at an armed fault point)', () => 
     });
 });
 
+describe('Windows in-place chat write retries and rollback guards', () => {
+    let tempRoot;
+    let chatsDir;
+    let backupsDir;
+    let ownerDir;
+    let originalPlatformDescriptor;
+    // Windows refuses to rename a file over a file that is open (EPERM), so case D cannot happen on a real Windows host.
+    const describeWhereOpenFileCanBeReplaced = process.platform === 'win32' ? describe.skip : describe;
+
+    beforeEach(() => {
+        chatStateCache.clear();
+        chatInfoCache.clear();
+        backupDedupeCache.clear();
+        clearChatRecoveryRuntimeCaches();
+        clearActiveDeferredChatPreWrites();
+        armChatIoFault();
+
+        originalPlatformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform');
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+
+        tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sb-fastpath-win-retry-'));
+        chatsDir = path.join(tempRoot, 'chats');
+        backupsDir = path.join(tempRoot, 'backups');
+        ownerDir = path.join(chatsDir, 'WinChar');
+        fs.mkdirSync(ownerDir, { recursive: true });
+        fs.mkdirSync(backupsDir, { recursive: true });
+    });
+
+    afterEach(() => {
+        armChatIoFault();
+        if (originalPlatformDescriptor) {
+            Object.defineProperty(process, 'platform', originalPlatformDescriptor);
+        }
+        jest.restoreAllMocks();
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    });
+
+    async function seedSettledChat(fileName) {
+        const chatFile = path.join(ownerDir, fileName);
+        const recoveryTarget = createCharacterChatTarget({
+            chatsDirectory: chatsDir,
+            backupDirectory: backupsDir,
+            owner: 'WinChar',
+            filename: fileName,
+            maxRecoveryStates: 25,
+        });
+        const initial = makeLargeChat(6, 'win-init');
+        const firstSave = await trySaveChat(initial, chatFile, false, 'user1', 'WinChar', backupsDir, {
+            recoveryTarget,
+            deferBackup: false,
+        });
+        await settleStatTimestamps();
+        const { latestPath } = getChatRecoveryPaths(recoveryTarget);
+        return { initial, firstSave, chatFile, recoveryTarget, latestPath };
+    }
+
+    function buildNextChat(initial, integrity, mes) {
+        const next = structuredClone(initial);
+        next[0].chat_metadata.integrity = integrity;
+        next.push({
+            name: 'User',
+            is_user: true,
+            send_date: '2026-06-02T00:00:00.000Z',
+            mes,
+            extra: {},
+        });
+        return next;
+    }
+
+    test('Case A: transient Windows EBUSY at after_barrier_1, during_body_write, and Barrier 3 fsyncSync completes in place without losing .latest.jsonl', async () => {
+        // Subcase 1: transient EBUSY at after_barrier_1
+        {
+            const { initial, firstSave, chatFile, recoveryTarget, latestPath } = await seedSettledChat('case-a-b1.jsonl');
+            const nextPayload = buildNextChat(initial, firstSave.integrity, 'Transient barrier 1');
+            let hits = 0;
+            armChatIoFault('after_barrier_1', () => {
+                if (++hits === 1) {
+                    throw Object.assign(new Error('Simulated EBUSY after barrier 1'), { code: 'EBUSY' });
+                }
+            });
+
+            const res = await trySaveChat(nextPayload, chatFile, false, 'user1', 'WinChar', backupsDir, {
+                recoveryTarget,
+                deferBackup: false,
+            });
+            armChatIoFault();
+
+            expect(hits).toBe(2);
+            expect(typeof res.integrity).toBe('string');
+            expect(res.integrity).not.toBe(firstSave.integrity);
+            const diskBytes = fs.readFileSync(chatFile);
+            expect(diskBytes[0]).toBe(0x7b);
+            const parsed = readChatJsonlStrict(chatFile);
+            expect(parsed.status).toBe('ok');
+            expect(parsed.records).toHaveLength(nextPayload.length);
+            expect(parsed.records.at(-1).mes).toBe('Transient barrier 1');
+            expect(fs.readFileSync(latestPath)).toEqual(diskBytes);
+            const loaded = loadActiveChatWithRecovery(recoveryTarget);
+            expect(loaded.status).toBe('ok');
+            expect(loaded.recovered).toBe(false);
+        }
+
+        // Subcase 2: partial body write + transient EBUSY at during_body_write
+        {
+            const { initial, firstSave, chatFile, recoveryTarget, latestPath } = await seedSettledChat('case-a-body.jsonl');
+            const nextPayload = buildNextChat(initial, firstSave.integrity, 'Transient partial body write');
+            let hits = 0;
+            armChatIoFault('during_body_write', () => {
+                if (++hits === 1) {
+                    throw Object.assign(new Error('Simulated EBUSY during body write'), { code: 'EBUSY' });
+                }
+            });
+
+            const res = await trySaveChat(nextPayload, chatFile, false, 'user1', 'WinChar', backupsDir, {
+                recoveryTarget,
+                deferBackup: false,
+            });
+            armChatIoFault();
+
+            expect(hits).toBe(2);
+            expect(res.integrity).not.toBe(firstSave.integrity);
+            const diskBytes = fs.readFileSync(chatFile);
+            expect(diskBytes[0]).toBe(0x7b);
+            const parsed = readChatJsonlStrict(chatFile);
+            expect(parsed.status).toBe('ok');
+            expect(parsed.records).toHaveLength(nextPayload.length);
+            expect(parsed.records.at(-1).mes).toBe('Transient partial body write');
+            expect(fs.readFileSync(latestPath)).toEqual(diskBytes);
+            const loaded = loadActiveChatWithRecovery(recoveryTarget);
+            expect(loaded.status).toBe('ok');
+            expect(loaded.recovered).toBe(false);
+        }
+
+        // Subcase 3: transient EBUSY at Barrier 3 fsyncSync
+        {
+            const { initial, firstSave, chatFile, recoveryTarget, latestPath } = await seedSettledChat('case-a-fsync3.jsonl');
+            const nextPayload = buildNextChat(initial, firstSave.integrity, 'Transient barrier 3 fsync');
+            const realOpenSync = fs.openSync.bind(fs);
+            const realFsyncSync = fs.fsyncSync.bind(fs);
+            const fdPaths = new Map();
+            let activeFsyncs = 0;
+            let injected = false;
+            jest.spyOn(fs, 'openSync').mockImplementation((target, ...rest) => {
+                const fd = realOpenSync(target, ...rest);
+                fdPaths.set(fd, String(target));
+                return fd;
+            });
+            jest.spyOn(fs, 'fsyncSync').mockImplementation((fd) => {
+                if (fdPaths.get(fd) === chatFile && ++activeFsyncs === 3 && !injected) {
+                    injected = true;
+                    throw Object.assign(new Error('Simulated EBUSY on barrier 3 fsync'), { code: 'EBUSY' });
+                }
+                return realFsyncSync(fd);
+            });
+
+            const res = await trySaveChat(nextPayload, chatFile, false, 'user1', 'WinChar', backupsDir, {
+                recoveryTarget,
+                deferBackup: true,
+            });
+            jest.restoreAllMocks();
+
+            expect(injected).toBe(true);
+            expect(res.integrity).not.toBe(firstSave.integrity);
+            const diskBytes = fs.readFileSync(chatFile);
+            expect(diskBytes[0]).toBe(0x7b);
+            const parsed = readChatJsonlStrict(chatFile);
+            expect(parsed.status).toBe('ok');
+            expect(parsed.records).toHaveLength(nextPayload.length);
+            expect(parsed.records.at(-1).mes).toBe('Transient barrier 3 fsync');
+            expect(fs.readFileSync(latestPath)).toEqual(diskBytes);
+            const loaded = loadActiveChatWithRecovery(recoveryTarget);
+            expect(loaded.status).toBe('ok');
+            expect(loaded.recovered).toBe(false);
+        }
+    });
+
+    test('Case B: exhausted Windows EBUSY after Barrier 1 rejects with EBUSY, leaves 0x84, keeps .latest.jsonl, blocks subsequent default save, and recovers on load', async () => {
+        const { initial, firstSave, chatFile, recoveryTarget, latestPath } = await seedSettledChat('case-b-exhausted.jsonl');
+        const nextPayload = buildNextChat(initial, firstSave.integrity, 'Exhausted EBUSY message');
+
+        let hits = 0;
+        armChatIoFault('after_barrier_1', () => {
+            hits++;
+            throw Object.assign(new Error('Simulated persistent EBUSY'), { code: 'EBUSY' });
+        });
+
+        let caughtError = null;
+        try {
+            await trySaveChat(nextPayload, chatFile, false, 'user1', 'WinChar', backupsDir, {
+                recoveryTarget,
+                deferBackup: false,
+            });
+        } catch (error) {
+            caughtError = error;
+        } finally {
+            armChatIoFault();
+        }
+
+        expect(hits).toBe(4);
+        expect(caughtError).not.toBeNull();
+        expect(caughtError.code).toBe('EBUSY');
+        expect(caughtError).not.toBeInstanceOf(IntegrityMismatchError);
+        expect(fs.readFileSync(chatFile)[0]).toBe(0x84);
+        expect(fs.existsSync(latestPath)).toBe(true);
+
+        const latestBeforeRetry = fs.readFileSync(latestPath);
+        const latestParsed = readChatJsonlStrict(latestPath);
+        expect(latestParsed.status).toBe('ok');
+        expect(latestParsed.records).toHaveLength(nextPayload.length);
+        expect(latestParsed.records.at(-1).mes).toBe('Exhausted EBUSY message');
+
+        // Subsequent default save (force: false) must reject without altering .latest.jsonl
+        const followUp = buildNextChat(initial, firstSave.integrity, 'Should not overwrite snapshot');
+        await expect(trySaveChat(followUp, chatFile, false, 'user1', 'WinChar', backupsDir, {
+            recoveryTarget,
+            deferBackup: true,
+        })).rejects.toThrow(/unparseable/i);
+        expect(fs.existsSync(latestPath)).toBe(true);
+        expect(fs.readFileSync(latestPath)).toEqual(latestBeforeRetry);
+
+        // Next open quarantines 0x84 and restores 100% of the new chat from .latest.jsonl
+        const recovered = loadActiveChatWithRecovery(recoveryTarget);
+        expect(recovered.status).toBe('ok');
+        expect(recovered.recovered).toBe(true);
+        expect(recovered.source).toBe('snapshot');
+        expect(recovered.records).toHaveLength(nextPayload.length);
+        expect(recovered.records.at(-1).mes).toBe('Exhausted EBUSY message');
+        expect(fs.readFileSync(chatFile)[0]).toBe(0x7b);
+    });
+
+    test('Case C: pre-mutation openSync EBUSY retries and rejects an outside edit with ESTALE while seeding .latest.jsonl from disk', async () => {
+        const { initial, firstSave, chatFile, recoveryTarget, latestPath } = await seedSettledChat('case-c-preopen.jsonl');
+        const nextPayload = buildNextChat(initial, firstSave.integrity, 'Stale save after external edit');
+        const externalBytes = Buffer.from(
+            '{"user_name":"User","character_name":"WinChar","chat_metadata":{"integrity":"external-edit-slug"}}\n{"name":"User","is_user":true,"mes":"External edit before retry open","extra":{}}',
+            'utf8',
+        );
+
+        const realOpenSync = fs.openSync.bind(fs);
+        let openFailures = 0;
+        jest.spyOn(fs, 'openSync').mockImplementation((target, flags, ...rest) => {
+            if (String(target) === chatFile && flags === 'r+' && openFailures === 0) {
+                openFailures++;
+                fs.writeFileSync(chatFile, externalBytes);
+                throw Object.assign(new Error('Simulated pre-open EBUSY'), { code: 'EBUSY' });
+            }
+            return realOpenSync(target, flags, ...rest);
+        });
+
+        let caughtError = null;
+        try {
+            await trySaveChat(nextPayload, chatFile, false, 'user1', 'WinChar', backupsDir, {
+                recoveryTarget,
+                deferBackup: true,
+            });
+        } catch (error) {
+            caughtError = error;
+        }
+
+        expect(openFailures).toBe(1);
+        expect(caughtError).toBeInstanceOf(IntegrityMismatchError);
+        expect(caughtError?.cause?.code).toBe('ESTALE');
+        expect(fs.readFileSync(chatFile)).toEqual(externalBytes);
+        expect(fs.existsSync(latestPath)).toBe(true);
+        expect(fs.readFileSync(latestPath)).toEqual(externalBytes);
+    });
+
+    describeWhereOpenFileCanBeReplaced('Case D: a path that is replaced while the file is open', () => {
+        test('Case D: path replaced during retry sleep after Barrier 1 rejects with ESTALE, leaves replacement intact, and seeds .latest.jsonl from it', async () => {
+            const { initial, firstSave, chatFile, recoveryTarget, latestPath } = await seedSettledChat('case-d-replace.jsonl');
+            const nextPayload = buildNextChat(initial, firstSave.integrity, 'Save against replaced path');
+            const replacementPath = path.join(ownerDir, 'case-d-replacement.tmp');
+            const replacementBytes = Buffer.from(
+                '{"user_name":"User","character_name":"WinChar","chat_metadata":{"integrity":"replacement-slug"}}\n{"name":"User","is_user":true,"mes":"Replacement file content","extra":{}}',
+                'utf8',
+            );
+            fs.writeFileSync(replacementPath, replacementBytes);
+
+            let hits = 0;
+            armChatIoFault('after_barrier_1', () => {
+                if (++hits === 1) {
+                    fs.renameSync(replacementPath, chatFile);
+                    throw Object.assign(new Error('Simulated EBUSY during replacement race'), { code: 'EBUSY' });
+                }
+            });
+
+            let caughtError = null;
+            try {
+                await trySaveChat(nextPayload, chatFile, false, 'user1', 'WinChar', backupsDir, {
+                    recoveryTarget,
+                    deferBackup: true,
+                });
+            } catch (error) {
+                caughtError = error;
+            } finally {
+                armChatIoFault();
+            }
+
+            expect(hits).toBe(2);
+            expect(caughtError).toBeInstanceOf(IntegrityMismatchError);
+            expect(caughtError?.cause?.code).toBe('ESTALE');
+            expect(fs.readFileSync(chatFile)).toEqual(replacementBytes);
+            expect(fs.existsSync(latestPath)).toBe(true);
+            expect(fs.readFileSync(latestPath)).toEqual(replacementBytes);
+        });
+    });
+
+    test('Case E: hard link added during retry sleep after Barrier 1 rejects with ESTALE, rolls back both links, and preserves .latest.jsonl', async () => {
+        const { initial, firstSave, chatFile, recoveryTarget, latestPath } = await seedSettledChat('case-e-hardlink.jsonl');
+        const originalBytes = fs.readFileSync(chatFile);
+        const aliasPath = path.join(ownerDir, 'case-e-alias.jsonl');
+        const nextPayload = buildNextChat(initial, firstSave.integrity, 'Save against hardlinked path');
+
+        let hits = 0;
+        armChatIoFault('after_barrier_1', () => {
+            if (++hits === 1) {
+                fs.linkSync(chatFile, aliasPath);
+                throw Object.assign(new Error('Simulated EBUSY during hard-link race'), { code: 'EBUSY' });
+            }
+        });
+
+        let caughtError = null;
+        try {
+            await trySaveChat(nextPayload, chatFile, false, 'user1', 'WinChar', backupsDir, {
+                recoveryTarget,
+                deferBackup: true,
+            });
+        } catch (error) {
+            caughtError = error;
+        } finally {
+            armChatIoFault();
+        }
+
+        expect(hits).toBe(2);
+        expect(caughtError).toBeInstanceOf(IntegrityMismatchError);
+        expect(caughtError?.cause?.code).toBe('ESTALE');
+        expect(fs.readFileSync(chatFile)).toEqual(originalBytes);
+        expect(fs.readFileSync(aliasPath)).toEqual(originalBytes);
+        expect(fs.existsSync(latestPath)).toBe(true);
+        expect(fs.readFileSync(latestPath)).toEqual(originalBytes);
+
+        const loaded = loadActiveChatWithRecovery(recoveryTarget);
+        expect(loaded.status).toBe('ok');
+        expect(loaded.recovered).toBe(false);
+    });
+
+    test('Case F: path deleted during retry sleep after Barrier 1 throws ENOENT without recreating the file and preserves .latest.jsonl', async () => {
+        const { initial, firstSave, chatFile, recoveryTarget, latestPath } = await seedSettledChat('case-f-delete.jsonl');
+        const nextPayload = buildNextChat(initial, firstSave.integrity, 'Save against deleted path');
+
+        let hits = 0;
+        armChatIoFault('after_barrier_1', () => {
+            if (++hits === 1) {
+                fs.unlinkSync(chatFile);
+                throw Object.assign(new Error('Simulated EBUSY during unlink race'), { code: 'EBUSY' });
+            }
+        });
+
+        let caughtError = null;
+        try {
+            await trySaveChat(nextPayload, chatFile, false, 'user1', 'WinChar', backupsDir, {
+                recoveryTarget,
+                deferBackup: true,
+            });
+        } catch (error) {
+            caughtError = error;
+        } finally {
+            armChatIoFault();
+        }
+
+        expect(hits).toBe(2);
+        expect(caughtError?.code).toBe('ENOENT');
+        expect(fs.existsSync(chatFile)).toBe(false);
+        expect(fs.existsSync(latestPath)).toBe(true);
+    });
+});
+
 describe('HTTP fast paths (/api/chats/get, /api/chats/search, /api/chats/recent) & 2,000-msg benchmark', () => {
     let server;
     let baseUrl;
@@ -1864,5 +2243,167 @@ describe('HTTP fast paths (/api/chats/get, /api/chats/search, /api/chats/recent)
         expect(saveRes.status).toBe(200);
         const savedBody = await saveRes.json();
         expect(savedBody.ok).toBe(true);
+    });
+
+    test('HTTP end-to-end: /api/chats/save retries transient Windows EBUSY across barriers and /api/chats/get recovers exhausted EBUSY from .latest.jsonl', async () => {
+        const charDir = path.join(directories.chats, 'WinHttpChar');
+        fs.mkdirSync(charDir, { recursive: true });
+        const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+        Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+
+        try {
+            const seedHttpChat = async (fileName) => {
+                const initial = makeLargeChat(4, 'http-win-init');
+                const seedRes = await postJson('/api/chats/save', {
+                    avatar_url: 'WinHttpChar.png',
+                    file_name: fileName,
+                    chat: initial,
+                    deferBackup: true,
+                });
+                const seedBody = await seedRes.json();
+                expect(seedRes.status).toBe(200);
+                await settleStatTimestamps();
+                const chatPath = path.join(charDir, `${fileName}.jsonl`);
+                const target = createCharacterChatTarget({
+                    chatsDirectory: directories.chats,
+                    backupDirectory: directories.backups,
+                    owner: 'WinHttpChar',
+                    filename: `${fileName}.jsonl`,
+                    maxRecoveryStates: 25,
+                });
+                const { latestPath } = getChatRecoveryPaths(target);
+                return { initial, seedBody, chatPath, latestPath };
+            };
+
+            const nextHttpChat = (initial, integrity, mes) => ([
+                { ...initial[0], chat_metadata: { ...(initial[0].chat_metadata || {}), integrity } },
+                ...initial.slice(1),
+                { name: 'User', is_user: true, mes, extra: {} },
+            ]);
+
+            // 1. Transient EBUSY at after_barrier_1 and during_body_write -> HTTP 200 and GET returns saved message
+            for (const [slugName, faultPoint] of [['http-b1', 'after_barrier_1'], ['http-body', 'during_body_write']]) {
+                const { initial, seedBody, chatPath, latestPath } = await seedHttpChat(slugName);
+                const payload = nextHttpChat(initial, seedBody.integrity, `HTTP transient ${faultPoint}`);
+                let hits = 0;
+                armChatIoFault(faultPoint, () => {
+                    if (++hits === 1) {
+                        throw Object.assign(new Error(`Simulated HTTP ${faultPoint} EBUSY`), { code: 'EBUSY' });
+                    }
+                });
+
+                const saveRes = await postJson('/api/chats/save', {
+                    avatar_url: 'WinHttpChar.png',
+                    file_name: slugName,
+                    chat: payload,
+                    deferBackup: false,
+                });
+                const saveBody = await saveRes.json();
+                armChatIoFault();
+
+                expect(saveRes.status).toBe(200);
+                expect(saveBody.ok).toBe(true);
+                expect(hits).toBe(2);
+                const diskBytes = fs.readFileSync(chatPath);
+                expect(diskBytes[0]).toBe(0x7b);
+                expect(fs.readFileSync(latestPath)).toEqual(diskBytes);
+
+                const getRes = await postJson('/api/chats/get', {
+                    avatar_url: 'WinHttpChar.png',
+                    file_name: slugName,
+                });
+                const loaded = await getRes.json();
+                expect(getRes.status).toBe(200);
+                expect(loaded.at(-1).mes).toBe(`HTTP transient ${faultPoint}`);
+            }
+
+            // 2. Transient EBUSY at Barrier 3 fsyncSync -> HTTP 200 and GET returns saved message
+            {
+                const { initial, seedBody, chatPath, latestPath } = await seedHttpChat('http-fsync3');
+                const payload = nextHttpChat(initial, seedBody.integrity, 'HTTP transient barrier 3 fsync');
+                const realOpenSync = fs.openSync.bind(fs);
+                const realFsyncSync = fs.fsyncSync.bind(fs);
+                const fdPaths = new Map();
+                let activeFsyncs = 0;
+                let injected = false;
+                const openSpy = jest.spyOn(fs, 'openSync').mockImplementation((target, ...rest) => {
+                    const fd = realOpenSync(target, ...rest);
+                    fdPaths.set(fd, String(target));
+                    return fd;
+                });
+                const fsyncSpy = jest.spyOn(fs, 'fsyncSync').mockImplementation((fd) => {
+                    if (fdPaths.get(fd) === chatPath && ++activeFsyncs === 3 && !injected) {
+                        injected = true;
+                        throw Object.assign(new Error('Simulated HTTP barrier 3 EBUSY'), { code: 'EBUSY' });
+                    }
+                    return realFsyncSync(fd);
+                });
+
+                const saveRes = await postJson('/api/chats/save', {
+                    avatar_url: 'WinHttpChar.png',
+                    file_name: 'http-fsync3',
+                    chat: payload,
+                    deferBackup: true,
+                });
+                const saveBody = await saveRes.json();
+                openSpy.mockRestore();
+                fsyncSpy.mockRestore();
+
+                expect(injected).toBe(true);
+                expect(saveRes.status).toBe(200);
+                expect(saveBody.ok).toBe(true);
+                const diskBytes = fs.readFileSync(chatPath);
+                expect(diskBytes[0]).toBe(0x7b);
+                expect(fs.readFileSync(latestPath)).toEqual(diskBytes);
+
+                const getRes = await postJson('/api/chats/get', {
+                    avatar_url: 'WinHttpChar.png',
+                    file_name: 'http-fsync3',
+                });
+                const loaded = await getRes.json();
+                expect(getRes.status).toBe(200);
+                expect(loaded.at(-1).mes).toBe('HTTP transient barrier 3 fsync');
+            }
+
+            // 3. Exhausted EBUSY after Barrier 1 -> HTTP 500, 0x84, .latest.jsonl kept, then POST /api/chats/get restores 200
+            {
+                const { initial, seedBody, chatPath, latestPath } = await seedHttpChat('http-exhausted');
+                const payload = nextHttpChat(initial, seedBody.integrity, 'HTTP exhausted EBUSY message');
+                let hits = 0;
+                armChatIoFault('after_barrier_1', () => {
+                    hits++;
+                    throw Object.assign(new Error('Simulated HTTP persistent EBUSY'), { code: 'EBUSY' });
+                });
+
+                const saveRes = await postJson('/api/chats/save', {
+                    avatar_url: 'WinHttpChar.png',
+                    file_name: 'http-exhausted',
+                    chat: payload,
+                    deferBackup: false,
+                });
+                await saveRes.text();
+                armChatIoFault();
+
+                expect(hits).toBe(4);
+                expect(saveRes.status).toBe(500);
+                expect(fs.readFileSync(chatPath)[0]).toBe(0x84);
+                expect(fs.existsSync(latestPath)).toBe(true);
+
+                const getRes = await postJson('/api/chats/get', {
+                    avatar_url: 'WinHttpChar.png',
+                    file_name: 'http-exhausted',
+                });
+                const loaded = await getRes.json();
+                expect(getRes.status).toBe(200);
+                expect(loaded).toHaveLength(payload.length);
+                expect(loaded.at(-1).mes).toBe('HTTP exhausted EBUSY message');
+                expect(fs.readFileSync(chatPath)[0]).toBe(0x7b);
+            }
+        } finally {
+            armChatIoFault();
+            if (originalPlatform) {
+                Object.defineProperty(process, 'platform', originalPlatform);
+            }
+        }
     });
 });

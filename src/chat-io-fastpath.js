@@ -1069,7 +1069,7 @@ export function writeAtomicBackupFileSync(filePath, data, encoding = 'utf8') {
  *   expectedStatTuple?: { dev: bigint, ino: bigint, size: bigint, mtimeNs: bigint, ctimeNs: bigint }|null,
  *   getRollbackBuffer?: () => Buffer,
  * }} options
- * @returns {{ dev: bigint, ino: bigint, size: bigint, mtimeNs: bigint, ctimeNs: bigint }} Post-write stat tuple
+ * @returns {{ dev: bigint, ino: bigint, size: bigint, mtimeNs: bigint, ctimeNs: bigint, validatedAtNs: bigint }|null} Post-write stat tuple
  */
 export function writeChatFileInPlaceFast(filePath, dataBuffer, {
     expectedFileIdentity = undefined,
@@ -1079,14 +1079,11 @@ export function writeChatFileInPlaceFast(filePath, dataBuffer, {
 } = {}) {
     const dataLength = dataBuffer.byteLength;
 
-    const writeInPlace = () => {
-        const fileDescriptor = fs.openSync(filePath, 'r+');
-        let operationFailed = false;
-        let targetMutated = false;
-        let readOriginalData = null;
-
+    const openAndVerifyTarget = () => {
+        const fd = fs.openSync(filePath, 'r+');
+        let originalData = null;
         try {
-            const descriptorStats = fs.fstatSync(fileDescriptor, { bigint: true });
+            const descriptorStats = fs.fstatSync(fd, { bigint: true });
             const pathStats = fs.lstatSync(filePath, { bigint: true });
             const matchesExpectedIdentity = !expectedFileIdentity
                 || sameFileIdentity(descriptorStats, expectedFileIdentity);
@@ -1106,19 +1103,41 @@ export function writeChatFileInPlaceFast(filePath, dataBuffer, {
                     throw Object.assign(new Error(`Refused to overwrite a changed file: ${filePath}`), { code: 'ESTALE' });
                 }
             } else if (expectedFileHash) {
-                readOriginalData = Buffer.alloc(Number(descriptorStats.size));
+                originalData = Buffer.alloc(Number(descriptorStats.size));
                 let offset = 0;
-                while (offset < readOriginalData.byteLength) {
-                    const bytesRead = fs.readSync(fileDescriptor, readOriginalData, offset, readOriginalData.byteLength - offset, offset);
+                while (offset < originalData.byteLength) {
+                    const bytesRead = fs.readSync(fd, originalData, offset, originalData.byteLength - offset, offset);
                     if (bytesRead === 0) break;
                     offset += bytesRead;
                 }
-                if (computeSha256(readOriginalData) !== expectedFileHash) {
+                if (computeSha256(originalData) !== expectedFileHash) {
                     throw Object.assign(new Error(`Refused to overwrite a changed file: ${filePath}`), { code: 'ESTALE' });
                 }
             }
 
-            if (dataLength > 0) {
+            return { fileDescriptor: fd, readOriginalData: originalData };
+        } catch (error) {
+            try {
+                fs.closeSync(fd);
+            } catch {
+                // Preserve the original pre-check error.
+            }
+            throw error;
+        }
+    };
+
+    const openResult = runWithWindowsRetries(openAndVerifyTarget);
+    if (!openResult.ok) {
+        throw openResult.error;
+    }
+
+    const { fileDescriptor, readOriginalData } = openResult.value;
+    let operationFailed = false;
+    let targetMutated = false;
+
+    try {
+        if (dataLength > 0) {
+            const writeBarriers = () => {
                 targetMutated = true;
                 // Barrier #1: poison byte 0 and fsync so any crash during body write triggers snapshot recovery.
                 writeAllSync(fileDescriptor, Buffer.from([dataBuffer[0] ^ 0xFF]));
@@ -1155,47 +1174,46 @@ export function writeChatFileInPlaceFast(filePath, dataBuffer, {
                     }
                     throw error;
                 }
-            }
+            };
 
-            const finalDescriptorStats = fs.fstatSync(fileDescriptor, { bigint: true });
-            const finalPathStats = fs.lstatSync(filePath, { bigint: true });
-            if (!sameFileIdentity(finalDescriptorStats, finalPathStats)
-                || finalDescriptorStats.nlink !== 1n || finalPathStats.nlink !== 1n) {
-                throw Object.assign(new Error(`Refused to finish writing a replaced or hard-linked file: ${filePath}`), { code: 'ESTALE' });
+            const barrierResult = runWithWindowsRetries(writeBarriers);
+            if (!barrierResult.ok) {
+                throw barrierResult.error;
             }
+        }
 
-            return withValidationTime(extractStatTuple(finalDescriptorStats));
-        } catch (error) {
-            operationFailed = true;
-            if (targetMutated && ['EMLINK', 'ESTALE'].includes(error?.code)) {
-                const rollbackData = readOriginalData ?? (typeof getRollbackBuffer === 'function' ? getRollbackBuffer() : null);
-                if (rollbackData) {
-                    try {
-                        writeAllSync(fileDescriptor, rollbackData);
-                        resizeFileSync(fileDescriptor, rollbackData.byteLength);
-                        fs.fsyncSync(fileDescriptor);
-                    } catch (rollbackError) {
-                        throw new AggregateError([error, rollbackError], `Failed to write and restore ${filePath}.`);
-                    }
-                }
-            }
-            throw error;
-        } finally {
-            try {
-                fs.closeSync(fileDescriptor);
-            } catch (error) {
-                if (!operationFailed) {
-                    console.warn(`Failed to close ${filePath} after its data was flushed.`, error?.code);
+        const finalDescriptorStats = fs.fstatSync(fileDescriptor, { bigint: true });
+        const finalPathStats = fs.lstatSync(filePath, { bigint: true });
+        if (!sameFileIdentity(finalDescriptorStats, finalPathStats)
+            || finalDescriptorStats.nlink !== 1n || finalPathStats.nlink !== 1n) {
+            throw Object.assign(new Error(`Refused to finish writing a replaced or hard-linked file: ${filePath}`), { code: 'ESTALE' });
+        }
+
+        return withValidationTime(extractStatTuple(finalDescriptorStats));
+    } catch (error) {
+        operationFailed = true;
+        if (targetMutated && ['EMLINK', 'ESTALE'].includes(error?.code)) {
+            const rollbackData = readOriginalData ?? (typeof getRollbackBuffer === 'function' ? getRollbackBuffer() : null);
+            if (rollbackData) {
+                try {
+                    writeAllSync(fileDescriptor, rollbackData);
+                    resizeFileSync(fileDescriptor, rollbackData.byteLength);
+                    fs.fsyncSync(fileDescriptor);
+                } catch (rollbackError) {
+                    throw new AggregateError([error, rollbackError], `Failed to write and restore ${filePath}.`);
                 }
             }
         }
-    };
-
-    const retryResult = runWithWindowsRetries(writeInPlace);
-    if (retryResult.ok) {
-        return retryResult.value;
+        throw error;
+    } finally {
+        try {
+            fs.closeSync(fileDescriptor);
+        } catch (error) {
+            if (!operationFailed) {
+                console.warn(`Failed to close ${filePath} after its data was flushed.`, error?.code);
+            }
+        }
     }
-    throw retryResult.error;
 }
 
 /**
